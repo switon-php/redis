@@ -10,9 +10,11 @@ use Switon\Console\Colors;
 use Switon\Core\Attribute\Autowired;
 use Switon\Core\ClockInterface;
 use Switon\Core\ConsoleInterface;
+use Switon\Core\Json;
 use Switon\Di\NamedLookupInterface;
 use Switon\Redis\ClientInterface;
 use Switon\Redis\Exception\ConnectionException;
+use Switon\Redis\RedisUri;
 use Throwable;
 
 use function count;
@@ -24,7 +26,6 @@ use function is_numeric;
 use function is_string;
 use function number_format;
 use function parse_url;
-use function preg_match;
 use function preg_split;
 use function sprintf;
 use function str_contains;
@@ -36,7 +37,7 @@ use function trim;
 use function ucfirst;
 
 /**
- * Redis diagnostics and server inspection.
+ * Redis diagnostics and server inspection. Cluster commands report one primary per invocation.
  *
  * Use when checking connectivity, machine-readable connection info, or raw INFO output from the console.
  *
@@ -66,15 +67,13 @@ class RedisCommand
     public function pingAction(string $connection = ''): int
     {
         try {
-            $redis = $this->getRedis($connection);
-            $pong = $redis->ping();
+            [$redis, $node] = $this->diagnosticTarget($connection);
+            $pong = $node === null ? $redis->ping() : $redis->ping($node);
             if ($pong !== 'PONG' && $pong !== true) {
                 return $this->console->error('Ping failed: unexpected response');
             }
-            $this->console->writeLn('OK');
+            $this->console->writeLn($node === null ? 'OK' : sprintf('OK (cluster primary %s)', $this->formatAddress(...$node)));
             return 0;
-        } catch (ConnectionException $e) {
-            return $this->console->error('Ping failed: {message}', ['message' => $e->getMessage()]);
         } catch (Throwable $e) {
             return $this->console->error('Ping failed: {message}', ['message' => $e->getMessage()]);
         }
@@ -87,33 +86,42 @@ class RedisCommand
      * @param bool $uri Include full connection URI with credentials (for agent/tooling to connect)
      * @param bool $json Output machine-readable JSON
      */
-    #[Hidden, Tool('[connection] [--uri]. Returns JSON: connection, status, latency_ms, host, port, database, version, keys, uri.')]
+    #[Hidden, Tool('[connection] [--uri]. Returns JSON: connection, status, latency_ms, host, port, database, version, keys, uri. Cluster reports scope=cluster-primary. Sentinel reports scope=sentinel-master and master.')]
     public function infoAction(string $connection = '', bool $uri = false, bool $json = true): int
     {
         try {
-            $redis = $this->getRedis($connection);
+            [$redis, $node, $master] = $this->diagnosticTarget($connection);
 
             $startedAt = $this->clock->microtime();
-            $pong = $redis->ping();
+            $pong = $node === null ? $redis->ping() : $redis->ping($node);
             $latency = $this->clock->elapsed($startedAt);
 
             if ($pong !== 'PONG' && $pong !== true) {
                 return $this->console->error('Connection check failed: Unexpected response from PING');
             }
 
-            $info = $redis->info('server');
-            $serverVersion = $info['redis_version'] ?? 'unknown';
-            $dbSize = $redis->dbsize();
+            $info = $node === null ? $redis->info('server') : $redis->info($node, 'server');
+            $serverVersion = is_array($info) && is_string($info['redis_version'] ?? null) ? $info['redis_version'] : 'unknown';
+            $dbSize = $node === null ? $redis->dbsize() : $redis->dbsize($node);
+            if (!is_int($dbSize)) {
+                ConnectionException::raise('Redis did not return a database size');
+            }
             $connName = $connection !== '' ? $connection : 'default';
 
             $connectionUri = $redis->getUri();
             $host = $port = $database = null;
-            if ($connectionUri !== null) {
+            if ($node !== null) {
+                [$host, $port] = $node;
+                $database = 0;
+            } elseif ($master !== null) {
+                $host = $redis->getHost();
+                $port = $redis->getPort();
+                $database = RedisUri::database($connectionUri ?? '');
+            } elseif ($connectionUri !== null) {
                 $parsed = parse_url($connectionUri);
                 $host = $parsed['host'] ?? 'localhost';
                 $port = $parsed['port'] ?? 6379;
-                $path = $parsed['path'] ?? '/0';
-                $database = preg_match('#/(\d+)#', $path, $matches) === 1 ? (int)$matches[1] : 0;
+                $database = RedisUri::database($connectionUri);
             }
             $host = $host ?? '';
             $port = $port ?? '';
@@ -130,15 +138,30 @@ class RedisCommand
                     'version' => $serverVersion,
                     'keys' => $dbSize,
                 ];
+                if ($node !== null) {
+                    $out['scope'] = 'cluster-primary';
+                } elseif ($master !== null) {
+                    $out['scope'] = 'sentinel-master';
+                    $out['master'] = $master;
+                }
                 if ($uri && $connectionUri !== null) {
                     $out['uri'] = $connectionUri;
                 }
-                $this->console->writeLn(json_encode($out, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+                $this->console->writeLn(Json::stringify($out));
                 return 0;
             }
 
             $headers = ['connection', 'status', 'latency', 'host', 'port', 'database', 'version', 'keys'];
             $row = [$connName, 'Connected', sprintf('%.2fms', $latency * 1000), $host, $port, $database, $serverVersion, $dbSize];
+            if ($node !== null) {
+                $headers[] = 'scope';
+                $row[] = 'cluster-primary';
+            } elseif ($master !== null) {
+                $headers[] = 'scope';
+                $row[] = 'sentinel-master';
+                $headers[] = 'master';
+                $row[] = $master;
+            }
             if ($uri) {
                 $headers[] = 'uri';
                 $row[] = $connectionUri ?? '';
@@ -146,23 +169,13 @@ class RedisCommand
             $this->console->table($headers, [$row]);
 
             return 0;
-        } catch (ConnectionException $e) {
-            $connName = $connection !== '' ? $connection : 'default';
-            if ($json) {
-                $this->console->writeLn(json_encode([
-                    'error' => $e->getMessage(),
-                    'connection' => $connName,
-                ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
-                return 1;
-            }
-            return $this->console->error('Info failed: {message}', ['message' => $e->getMessage()]);
         } catch (Throwable $e) {
             $connName = $connection !== '' ? $connection : 'default';
             if ($json) {
-                $this->console->writeLn(json_encode([
+                $this->console->writeLn(Json::stringify([
                     'error' => $e->getMessage(),
                     'connection' => $connName,
-                ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+                ]));
                 return 1;
             }
             return $this->console->error('Info failed: {message}', ['message' => $e->getMessage()]);
@@ -178,17 +191,20 @@ class RedisCommand
     public function serverAction(string $connection = '', string $section = ''): int
     {
         try {
-            $redis = $this->getRedis($connection);
-
-            // Print the connection target first (machine-friendly), as requested.
+            [$redis, $node, $master] = $this->diagnosticTarget($connection);
             $connectionUri = $redis->getUri();
-            if ($connectionUri !== null) {
+            if ($node !== null) {
+                $this->console->writeLn('cluster://' . $this->formatAddress(...$node));
+                $this->console->writeLn('Scope: cluster-primary');
+            } elseif ($master !== null && $connectionUri !== null) {
+                $this->console->writeLn(RedisUri::endpoint($connectionUri));
+                $this->console->writeLn(sprintf('Master: %s (%s)', $master, $this->formatAddress($redis->getHost(), $redis->getPort())));
+            } elseif ($connectionUri !== null) {
                 $parsed = parse_url($connectionUri);
                 $host = $parsed['host'] ?? 'localhost';
                 $port = $parsed['port'] ?? 6379;
-                $path = $parsed['path'] ?? '/0';
-                $database = preg_match('#/(\d+)#', $path, $matches) === 1 ? (int)$matches[1] : 0;
-                $this->console->writeLn(sprintf('redis://%s:%s/%d', $host, $port, $database));
+                $database = RedisUri::database($connectionUri);
+                $this->console->writeLn(sprintf('%s://%s:%s/%d', $parsed['scheme'] ?? 'redis', $host, $port, $database));
             }
 
             if ($connection !== '') {
@@ -198,10 +214,10 @@ class RedisCommand
                 $this->console->writeLn();
             }
 
-            // Get info - According to Redis doc, no args should return all fields
-            // Pass no argument instead of null for full info to avoid segfault
+            // Omit the section argument for full INFO. Cluster routing precedes any section.
             try {
-                $response = $section !== '' ? $redis->info($section) : $redis->info();
+                $sections = $section === '' ? [] : [$section];
+                $response = $node === null ? $redis->info(...$sections) : $redis->info($node, ...$sections);
             } catch (Throwable $e) {
                 return $this->console->error('Exception in info(): {message}', [
                     'message' => $e->getMessage(),
@@ -255,12 +271,6 @@ class RedisCommand
 
             $currentSection = '';
             foreach ($info as $key => $value) {
-
-                // Ensure key is a string
-                if (!is_string($key) && !is_int($key)) {
-                    continue;
-                }
-
                 $keyStr = (string)$key;
 
                 // Handle section headers (keys starting with #)
@@ -305,6 +315,42 @@ class RedisCommand
                 'trace' => $e->getTraceAsString(),
             ]);
         }
+    }
+
+    /** Bracket IPv6 literals for display without changing the driver’s routing address. */
+    protected function formatAddress(string $host, int $port): string
+    {
+        if (str_contains($host, ':') && !str_starts_with($host, '[')) {
+            $host = "[$host]";
+        }
+
+        return "$host:$port";
+    }
+
+    /**
+     * Pin discovery and metrics to one connection for Cluster and Sentinel.
+     *
+     * @return array{ClientInterface, array{string, int}|null, string|null} Client, Cluster route and Sentinel master name.
+     */
+    protected function diagnosticTarget(string $connection): array
+    {
+        $client = $this->getRedis($connection);
+        $uri = $client->getUri() ?? '';
+        $scheme = RedisUri::scheme($uri);
+        if ($scheme === 'sentinel') {
+            return [$client->getTransient(), null, RedisUri::master($uri)];
+        }
+        if ($scheme !== 'cluster') {
+            return [$client, null, null];
+        }
+
+        $cluster = $client->getTransient();
+        $primary = $cluster->_masters()[0] ?? null;
+        if ($primary === null) {
+            ConnectionException::raise('Redis Cluster reported no primary nodes');
+        }
+
+        return [$cluster, $primary, null];
     }
 
     /**

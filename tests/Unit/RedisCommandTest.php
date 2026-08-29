@@ -58,6 +58,135 @@ class RedisCommandTest extends TestCase
         $this->assertSame(0, $code);
     }
 
+    public function testTlsServerKeepsTheSchemeAndHidesCredentials(): void
+    {
+        $this->redis->uri = 'rediss://user:secret@cache.example:6380/2?db=5&auth=secret';
+        $lines = [];
+        $this->console->method('writeLn')->willReturnCallback(static function (string $line = '') use (&$lines): void {
+            $lines[] = $line;
+        });
+
+        $this->assertSame(0, $this->command->serverAction());
+        $this->assertSame('rediss://cache.example:6380/5', $lines[0]);
+        $this->assertStringNotContainsString('secret', implode("
+", $lines));
+    }
+
+    public function testSentinelInfoUsesTheResolvedMasterForTheAddressAndMetrics(): void
+    {
+        $client = new FakeSentinelClient();
+        $this->command->setRedis($client);
+        $result = null;
+        $this->console->expects($this->once())->method('writeLn')
+            ->willReturnCallback(static function (string $line) use (&$result): void {
+                $result = json_decode($line, true);
+            });
+
+        $this->assertSame(0, $this->command->infoAction());
+        $this->assertSame('sentinel-master', $result['scope']);
+        $this->assertSame('orders', $result['master']);
+        $this->assertSame(['::1', 6381, 4], [$result['host'], $result['port'], $result['database']]);
+        $this->assertSame(17, $result['keys']);
+        $this->assertSame('7.4.0', $result['version']);
+        $this->assertArrayNotHasKey('uri', $result);
+        $this->assertSame([], $client->calls);
+        $this->assertEqualsCanonicalizing(['ping', 'info', 'dbsize', 'getHost', 'getPort'], $client->transient->calls);
+    }
+
+    public function testSentinelServerSeparatesConfiguredSeedsFromTheSelectedMaster(): void
+    {
+        $client = new FakeSentinelClient();
+        $this->command->setRedis($client);
+        $lines = [];
+        $this->console->method('writeLn')->willReturnCallback(static function (string $line = '') use (&$lines): void {
+            $lines[] = $line;
+        });
+
+        $this->assertSame(0, $this->command->serverAction());
+        $this->assertSame('sentinel://first:26379,second/main', $lines[0]);
+        $this->assertSame('Master: orders ([::1]:6381)', $lines[1]);
+        $this->assertStringNotContainsString('secret', implode("
+", $lines));
+        $this->assertSame([], $client->calls);
+        $this->assertEqualsCanonicalizing(['info', 'getHost', 'getPort'], $client->transient->calls);
+    }
+
+    public function testClusterIpv6DisplayLeavesTheRoutingAddressUnchanged(): void
+    {
+        $cluster = new FakeRedisClusterClient();
+        $cluster->primaries = [['::1', 7001]];
+        $this->command->setRedis($cluster);
+        $lines = [];
+        $this->console->method('writeLn')->willReturnCallback(static function (string $line = '') use (&$lines): void {
+            $lines[] = $line;
+        });
+
+        $this->assertSame(0, $this->command->pingAction());
+        $this->assertSame('OK (cluster primary [::1]:7001)', $lines[0]);
+        $this->assertSame(0, $this->command->serverAction());
+        $this->assertSame('cluster://[::1]:7001', $lines[1]);
+        $this->assertSame([['_masters'], ['info', ['::1', 7001]]], $cluster->transient->calls);
+    }
+
+    public function testClusterPingIdentifiesThePrimaryItChecked(): void
+    {
+        $cluster = new FakeRedisClusterClient();
+        $this->command->setRedis($cluster);
+        $this->console->expects($this->once())->method('writeLn')->with('OK (cluster primary 10.0.0.8:7001)');
+
+        $this->assertSame(0, $this->command->pingAction());
+        $this->assertSame([['_masters'], ['ping', ['10.0.0.8', 7001]]], $cluster->transient->calls);
+    }
+
+    public function testClusterInfoReportsOnePrimaryAndUsesItsAddressForEveryMetric(): void
+    {
+        $cluster = new FakeRedisClusterClient();
+        $this->command->setRedis($cluster);
+        $result = null;
+        $this->console->expects($this->once())->method('writeLn')
+            ->willReturnCallback(static function (string $line) use (&$result): void {
+                $result = json_decode($line, true);
+            });
+
+        $this->assertSame(0, $this->command->infoAction());
+        $node = ['10.0.0.8', 7001];
+        $this->assertSame([['_masters'], ['ping', $node], ['info', $node, 'server'], ['dbsize', $node]], $cluster->transient->calls);
+        $this->assertSame('cluster-primary', $result['scope']);
+        $this->assertSame($node, [$result['host'], $result['port']]);
+        $this->assertSame(0, $result['database']);
+        $this->assertSame('7.4.0', $result['version']);
+        $this->assertSame(12, $result['keys']);
+        $this->assertArrayNotHasKey('uri', $result);
+    }
+
+    public function testClusterServerRoutesTheSectionAndDisplaysThePrimary(): void
+    {
+        $cluster = new FakeRedisClusterClient();
+        $this->command->setRedis($cluster);
+        $lines = [];
+        $this->console->method('writeLn')->willReturnCallback(static function (string $line = '') use (&$lines): void {
+            $lines[] = $line;
+        });
+
+        $this->assertSame(0, $this->command->serverAction('', 'memory'));
+        $this->assertSame('cluster://10.0.0.8:7001', $lines[0]);
+        $this->assertSame('Scope: cluster-primary', $lines[1]);
+        $this->assertSame([['_masters'], ['info', ['10.0.0.8', 7001], 'memory']], $cluster->transient->calls);
+    }
+
+    public function testClusterPingFailsWhenNoPrimaryIsAvailable(): void
+    {
+        $cluster = new FakeRedisClusterClient();
+        $cluster->primaries = [];
+        $this->command->setRedis($cluster);
+        $this->console->expects($this->once())->method('error')
+            ->with('Ping failed: {message}', ['message' => 'Redis Cluster reported no primary nodes'], 1)
+            ->willReturn(1);
+
+        $this->assertSame(1, $this->command->pingAction());
+        $this->assertSame([['_masters']], $cluster->transient->calls);
+    }
+
     public function testPingActionReturnsErrorWhenNamedConnectionReturnsUnexpectedResponse(): void
     {
         $named = new FakeRedisClient();
@@ -99,7 +228,7 @@ class RedisCommandTest extends TestCase
     public function testInfoActionOutputsJsonWithParsedUriAndMetrics(): void
     {
         $this->redis->pingResponse = true;
-        $this->redis->uri = 'redis://user:pass@127.0.0.1:6380/2';
+        $this->redis->uri = 'redis://user:pass@127.0.0.1:6380/2?db=5&auth=secret';
         $this->redis->infoResponse = ['redis_version' => '7.2.5'];
         $this->redis->dbsizeResponse = 33;
 
@@ -117,10 +246,10 @@ class RedisCommandTest extends TestCase
         $this->assertSame('Connected', $captured['status']);
         $this->assertSame('127.0.0.1', $captured['host']);
         $this->assertSame(6380, $captured['port']);
-        $this->assertSame(2, $captured['database']);
+        $this->assertSame(5, $captured['database']);
         $this->assertSame('7.2.5', $captured['version']);
         $this->assertSame(33, $captured['keys']);
-        $this->assertSame('redis://user:pass@127.0.0.1:6380/2', $captured['uri']);
+        $this->assertSame($this->redis->uri, $captured['uri']);
         $this->assertArrayHasKey('latency_ms', $captured);
     }
 
@@ -437,5 +566,63 @@ class FakeRedisClient implements ClientInterface
     public function getTransient(): static
     {
         return $this;
+    }
+}
+
+class FakeRedisClusterClient implements ClientInterface
+{
+    public array $primaries = [['10.0.0.8', 7001], ['10.0.0.9', 7002]];
+    public array $calls = [];
+    public ?self $transient = null;
+
+    public function getUri(): string
+    {
+        return 'cluster://seed:7000,backup?auth=secret';
+    }
+
+    public function getTransient(): static
+    {
+        return $this->transient = clone $this;
+    }
+
+    public function __call(string $method, array $arguments): mixed
+    {
+        $this->calls[] = [$method, ...$arguments];
+
+        return match ($method) {
+            '_masters' => $this->primaries,
+            'ping' => true,
+            'info' => ['redis_version' => '7.4.0'],
+            'dbsize' => 12,
+        };
+    }
+}
+
+class FakeSentinelClient implements ClientInterface
+{
+    public array $calls = [];
+    public ?self $transient = null;
+
+    public function getUri(): string
+    {
+        return 'sentinel://user:secret@first:26379,second/main?master=orders&db=4&auth=secret&sentinel_auth=secret';
+    }
+
+    public function getTransient(): static
+    {
+        return $this->transient = clone $this;
+    }
+
+    public function __call(string $method, array $arguments): mixed
+    {
+        $this->calls[] = $method;
+
+        return match ($method) {
+            'getHost' => '::1',
+            'getPort' => 6381,
+            'ping' => true,
+            'info' => ['redis_version' => '7.4.0'],
+            'dbsize' => 17,
+        };
     }
 }
