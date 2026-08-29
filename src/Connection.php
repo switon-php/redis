@@ -223,11 +223,16 @@ class Connection implements OwnerAwareInterface
         }
 
         try {
-            $mode = $this->redis->getMode();
-            $clean = $mode === Redis::ATOMIC || $this->redis->discard();
+            $redis = $this->redis;
+            $mode = $redis->getMode();
+            $clean = $mode === Redis::ATOMIC;
+            // Cluster handles have no MULTI/PIPELINE reset. A non-atomic cluster client is closed below.
+            if (!$clean && $redis instanceof Redis) {
+                $clean = $redis->discard();
+            }
             // Discarding a client-side pipeline leaves a server-side WATCH active.
             if ($clean && $this->watching && $mode !== Redis::MULTI) {
-                $clean = $this->redis->unwatch();
+                $clean = $redis instanceof Redis && $redis->unwatch();
             }
         } catch (Throwable) {
             $clean = false;
@@ -259,9 +264,10 @@ class Connection implements OwnerAwareInterface
 
         $name = strtolower($name);
         $read_timeout = null;
-        if (in_array($name, ['subscribe', 'psubscribe', 'ssubscribe', 'monitor'], true)) {
-            $read_timeout = $redis->getOption(Redis::OPT_READ_TIMEOUT);
-            $redis->setOption(Redis::OPT_READ_TIMEOUT, -1);
+        $native = $redis instanceof Redis ? $redis : null;
+        if ($native !== null && in_array($name, ['subscribe', 'psubscribe', 'ssubscribe', 'monitor'], true)) {
+            $read_timeout = $native->getOption(Redis::OPT_READ_TIMEOUT);
+            $native->setOption(Redis::OPT_READ_TIMEOUT, -1);
         }
 
         try {
@@ -275,8 +281,8 @@ class Connection implements OwnerAwareInterface
                 $this->watching = false;
             }
         } finally {
-            if ($read_timeout !== null) {
-                $redis->setOption(Redis::OPT_READ_TIMEOUT, $read_timeout);
+            if ($read_timeout !== null && $native !== null) {
+                $native->setOption(Redis::OPT_READ_TIMEOUT, $read_timeout);
             }
         }
 

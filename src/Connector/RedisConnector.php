@@ -13,6 +13,7 @@ use Switon\Redis\Exception\AuthException;
 use Switon\Redis\Exception\ConnectionException;
 use Switon\Redis\RedisUri;
 
+use function is_string;
 use function md5;
 use function parse_url;
 
@@ -60,7 +61,8 @@ class RedisConnector implements ConnectorInterface
             ConnectionException::raise('Failed to connect to Redis server at "{uri}"', ['uri' => RedisUri::endpoint($uri)]);
         }
 
-        if (($auth = $query['auth'] ?? '') !== '' && !$redis->auth($auth)) {
+        $auth = $query['auth'] ?? '';
+        if (is_string($auth) && $auth !== '' && !$redis->auth($auth)) {
             $redis->close();
             AuthException::raise('Redis authentication failed for server at "{uri}"', ['uri' => RedisUri::endpoint($uri)]);
         }

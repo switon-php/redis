@@ -50,7 +50,9 @@ class SentinelConnector implements ConnectorInterface
 
         $master = RedisUri::master($uri);
         $sentinelAuth = $query['sentinel_auth'] ?? '';
+        $sentinelAuth = is_string($sentinelAuth) ? $sentinelAuth : '';
         $redisAuth = $query['auth'] ?? '';
+        $redisAuth = is_string($redisAuth) ? $redisAuth : '';
 
         foreach (RedisUri::seeds($uri, 26379) as [$sentinelHost, $sentinelPort]) {
             /** @var Redis $sentinel */

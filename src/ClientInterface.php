@@ -40,6 +40,8 @@ use Switon\Core\Attribute\AiEntry;
  * @method mixed ping(string|array{string, int}|null $keyOrMessage = null, ?string $message = null) Cluster calls require a routing key or node first.
  * @method array<array-key, mixed>|false|static info(string|array{string, int} ...$sections) Cluster calls take the routing key or node before sections.
  * @method int|static dbsize(string|array{string, int}|null $node = null) Cluster calls require a routing key or node.
+ * @method string getHost() Connected node address. Sentinel diagnostics read this from the transient client.
+ * @method int getPort() Connected node port. Sentinel diagnostics read this from the transient client.
  *
  * @see \Switon\Redis\Client
  * @see \Switon\Redis\Client::__call()
