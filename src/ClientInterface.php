@@ -12,13 +12,15 @@ use Switon\Core\Attribute\AiEntry;
  *
  * Use the injected client for independent commands. Keep one transient client for
  * a transaction, pipeline, scan or subscription. Both paths use the configured
- * database. Calling select() on either path throws CallInPoolException.
+ * database. Both reject `select()` before execution.
+ *
+ * On a shared client, `CallInPoolException` can also follow execution if the
+ * command returned an object. Check for side effects before retrying.
  *
  * Road-signs:
  * - transactions / pipelines / subscriptions: getTransient()
  * - incremental scans: scan() / hScan() / sScan() / zScan()
- * - connection events: RedisConnecting / RedisConnected / RedisClose
- * - command events: RedisCalling / RedisCalled
+ * - connection and command events: RedisConnected / RedisCalling / RedisCalled
  * - application cache / rate limits: SimpleCache / RateLimiterInterface
  * - background jobs / delayed delivery: QueueInterface
  * - named Redis clients: NamedLookupInterface
