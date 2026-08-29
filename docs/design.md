@@ -1,43 +1,42 @@
 # Design Rationale {#design-rationale}
-`switon/redis` standardizes pooled Redis access while keeping connection-bound workflows explicit.
+
+## Why make connection ownership explicit? {#purpose}
+
+Two independent reads can use different connections. A `WATCH`, a read and a subsequent
+transaction must reach the same connection. The application knows where that sequence ends.
+`getTransient()` makes the boundary visible without requiring a second pool configuration.
+
+## What keeps a chain alive? {#transient-client}
+
+The transient client is a clone holding a `PoolGuard` from the original client's pool.
+When phpredis returns its own handle for a queued command, Switon returns the transient
+client to the caller. That keeps the guard alive even in `getTransient()->pipeline()->get($key)->exec()`.
+
+The last reference controls return. An assigned client still holds its slot after `exec()`.
+Keep it local to the operation or release it with `unset()` when finished.
+
+## What can the next borrower inherit? {#cleanup}
+
+Before the guard returns the connection, Switon discards an unfinished transaction or
+pipeline and clears an outstanding watch. A pipeline flush leaves server-side watches active,
+so cleanup checks for a pending watch even after a batch has finished. An idle heartbeat
+would enqueue an extra command inside a batch, so the check is skipped during a batch or watch.
+
+If cleanup fails, the wrapper detaches the native handle and explicitly attempts to close it.
+Dropping the PHP reference alone can leave a persistent socket available to another borrower
+with an active watch. Failed database selection also closes the handle before propagating the error.
+
+Database selection lasts beyond a command. Each client chooses its database when opening
+the connection. Both borrowing modes reject `select()`. The client does not track arbitrary
+state changes made through raw commands or native driver options.
+
+## Why are scans explicit methods? {#scans}
+
+PHP's `__call()` cannot recover a caller's reference from an ordinary argument.
+The four scan methods accept a cursor by reference and keep that reference while
+forwarding the call through the usual command events.
 
 ## See also {#see-also}
 
-- [Redis Package](README.md) — pooled client, transient client, URI routing, and diagnostics
-- [Redis FAQ](faq.md#redis-faq) — short answers for common Redis usage questions
-
----
-
-## Why This Package Exists {#purpose}
-
-Redis is used for several different jobs in one app: cache, sessions, queues, counters, and coordination.
-Those jobs do not all have the same connection-state needs.
-
-This package gives the framework one Redis model for:
-
-- pooled ordinary commands
-- explicit connection affinity when state matters
-- URI-driven routing for single-node, TLS, Sentinel, and Cluster
-- lifecycle events for observability
-
-## Why The Pooled Path Comes First {#pooled-path-comes}
-
-Most Redis calls are short and stateless.
-
-Pooled mode keeps that path simple and efficient. The trade-off is that stateful commands must opt into
-`getTransient()`.
-
-## Why The Guard Exists {#guard}
-
-Commands that depend on connection continuity fail fast on the pooled client.
-
-That is stricter than passing them through and hoping for the best, but it keeps hidden connection state out of the
-common path.
-
-## What The Package Leaves To The Application {#outside}
-
-It does not hide blocking command semantics.
-
-It does not turn Redis into a cache abstraction.
-
-It does not guess which named client should be used when the app has multiple Redis targets.
+- [Usage guide](README.md#quick-start)
+- [Troubleshooting](faq.md#redis-faq)

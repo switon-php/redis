@@ -1,43 +1,39 @@
 # Redis FAQ {#redis-faq}
 
-Short answers for pooled mode, transient clients, URI routing, and diagnostics.
+## Borrowing {#borrowing}
 
-> **Prerequisites:** [Redis Package](README.md)
+### Why did I get `CallInPoolException`? {#multi-scan-fail}
 
-## Getting Started {#getting-started}
+Start transactions, pipelines, scans and subscriptions on `$redis->getTransient()`.
+For `select()`, configure a client for the target database instead. Method names are checked
+case-insensitively.
 
-### When should I use `getTransient()`? {#use-gettransient}
+### Why is the pool still busy after `exec()`? {#use-gettransient}
 
-Use it when one workflow needs connection state, such as transactions, scans, or blocking Redis commands.
+A variable holding the transient client still owns a slot. Release it after the last command.
+With a one-slot pool, calling the original client while holding a transient can exhaust the pool.
+Use the transient for related commands within the same operation.
 
-### Can I keep using ordinary Redis commands on the pooled client? {#pooled-commands}
+### Why does a scan return no keys before it finishes? {#scan-batches}
 
-Yes. `get()`, `set()`, `del()`, and similar commands are the intended pooled path.
+A batch may have no matches. Check the cursor after every call, including an empty result.
+Pass the same variable to the [next scan](README.md#scans).
 
-### Why do `multi()` or `scan()` fail on the pooled client? {#multi-scan-fail}
+## Connections {#connection}
 
-They need a stable connection. Switch that workflow to `getTransient()`.
+### Does `heartbeat=0` disable checks? {#heartbeat-zero}
 
-## Connection {#connection}
+No. Any positive idle interval can trigger a check on the next eligible call. A failed check
+opens a new connection and repeats Sentinel discovery if configured. This is a reuse check,
+not a background timer or an automatic retry of failed application commands.
 
-### Which URI scheme should I use? {#which-uri-scheme}
+### Why does the database differ from the URI path? {#cluster-db}
 
-Use `redis://` for single-node Redis, `rediss://` for TLS, `sentinel://` for Sentinel, and `cluster://` for Redis Cluster.
+The `db` query option wins over a single-node path. A Sentinel path names the master.
+Redis Cluster uses database zero.
 
-`master=` in the query string overrides the Sentinel master name in the path.
+### Is the URI safe to log? {#uri-logging}
 
-### What does `heartbeat=0` mean? {#heartbeat-zero}
-
-It does not disable the check. The existing connection is checked on later calls.
-
-### Does `cluster://` honor `db=`? {#cluster-db}
-
-No. Cluster connections ignore database selection.
-
-## Diagnostics {#quality-and-diagnostics}
-
-### What commands does the package ship? {#commands}
-
-`redis:ping`, `redis:info`, and `redis:server`.
-
-Pass a named connection when you want a non-default Redis client; empty means the default injected client.
+`getUri()` returns the original string. The JSON representations of `RedisConnecting`,
+`RedisConnected` and `RedisClose` omit user information and query options. Their public `uri` properties still
+contain the original value. See [diagnostics](README.md#diagnostics).
