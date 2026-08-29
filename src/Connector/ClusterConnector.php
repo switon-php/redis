@@ -9,16 +9,7 @@ use RedisCluster;
 use Switon\Core\MakerInterface;
 use Switon\Core\Runtime;
 use Switon\Redis\ConnectorInterface;
-use Switon\Redis\Exception\InvalidUriFormatException;
-
-use function array_filter;
-use function count;
-use function explode;
-use function parse_str;
-use function parse_url;
-use function str_contains;
-use function str_starts_with;
-use function trim;
+use Switon\Redis\RedisUri;
 
 /**
  * Connector for `cluster://` Redis Cluster URIs.
@@ -43,29 +34,19 @@ class ClusterConnector implements ConnectorInterface
 
     public function connect(string $uri): Redis|RedisCluster
     {
-        $seedPart = $uri;
-        if (str_starts_with($seedPart, 'cluster://')) {
-            $seedPart = substr($seedPart, 10);
-        }
-        $seedPart = explode('?', $seedPart, 2)[0];
-        $seedPart = explode('/', $seedPart, 2)[0];
-
         $seeds = [];
-        foreach (array_filter(explode(',', $seedPart)) as $host) {
-            $host = trim($host);
-            $seeds[] = str_contains($host, ':') ? $host : "$host:6379";
-        }
-        if (count($seeds) === 0) {
-            InvalidUriFormatException::raise('Invalid Redis cluster URI format: "{uri}"', ['uri' => $uri]);
+        foreach (RedisUri::seeds($uri, 6379) as [$host, $port]) {
+            $seeds[] = "$host:$port";
         }
 
-        parse_str(parse_url($uri, PHP_URL_QUERY) ?? '', $query);
+        $query = RedisUri::query($uri);
         $timeout = isset($query['timeout']) ? (int)$query['timeout'] : 1;
+        $readTimeout = (float)($query['read_timeout'] ?? 0.0);
         $persistent = Runtime::isCoroutineEnabled() && isset($query['persistent']) && $query['persistent'] !== '0';
         $auth = $query['auth'] ?? null;
 
         /** @var RedisCluster $cluster */
-        $cluster = $this->maker->make(RedisCluster::class, [null, $seeds, $timeout, null, $persistent, $auth]);
+        $cluster = $this->maker->make(RedisCluster::class, [null, $seeds, $timeout, $readTimeout, $persistent, $auth]);
         return $cluster;
     }
 }

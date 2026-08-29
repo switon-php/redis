@@ -9,9 +9,7 @@ use Switon\Core\SenderAwareInterface;
 use Switon\Eventing\Attribute\EventLevel;
 use Switon\Eventing\Severity;
 use Switon\Redis\Connection;
-
-use function strpos;
-use function substr;
+use Switon\Redis\RedisUri;
 
 /**
  * Event emitted before Redis connection attempts.
@@ -40,15 +38,9 @@ class RedisConnecting implements JsonSerializable, SenderAwareInterface
         return $this->sender;
     }
 
-    /**
-     * Returns a JSON payload with URI query parameters removed.
-     *
-     * @return array<string, mixed>
-     */
+    /** @return array{uri: string} Endpoint without credentials or query options. */
     public function jsonSerialize(): array
     {
-        $uri = $this->uri;
-        $pos = strpos($uri, '?');
-        return ['uri' => $pos > 0 ? substr($uri, 0, $pos) : $uri];
+        return ['uri' => RedisUri::endpoint($this->uri)];
     }
 }

@@ -17,7 +17,7 @@ use function strlen;
 use function substr;
 
 /**
- * Event emitted after Redis commands are executed.
+ * Emitted when a native Redis call returns, including a queued command before `exec()`.
  *
  * Log category: `switon.redis.called`
  *
@@ -33,7 +33,7 @@ class RedisCalled implements EventLogInterface, SenderAwareInterface
 
     /**
      * @param string $method Redis method name
-     * @param array<int, mixed> $arguments Redis method arguments
+     * @param array<int|string, mixed> $arguments Redis method arguments
      * @param float $elapsed Execution time in seconds
      * @param mixed $return Redis command return value
      */

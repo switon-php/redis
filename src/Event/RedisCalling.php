@@ -31,7 +31,7 @@ class RedisCalling implements EventLogInterface, SenderAwareInterface
     public Connection $sender;
     /**
      * @param string $method Redis method name
-     * @param array<int, mixed> $arguments Redis method arguments
+     * @param array<int|string, mixed> $arguments Redis method arguments
      */
     public function __construct(
         Connection $sender,
@@ -56,7 +56,7 @@ class RedisCalling implements EventLogInterface, SenderAwareInterface
     public function log(object $event, LoggerInterface $logger): void
     {
         // Log blocking Redis commands
-        if (stripos(',blPop,brPop,brpoplpush,subscribe,psubscribe,', ",$this->method,") !== false) {
+        if (stripos(',blPop,brPop,brpoplpush,subscribe,psubscribe,ssubscribe,', ",$this->method,") !== false) {
             $args = substr(Json::stringify($this->arguments, JSON_PARTIAL_OUTPUT_ON_ERROR), 1, -1);
             $logger->debug(Categorized::of('switon.redis.' . $this->method, "\$redis->$this->method({0}) ... blocking"), [$args]);
         }

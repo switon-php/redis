@@ -12,22 +12,13 @@ use Switon\Core\Runtime;
 use Switon\Redis\ConnectorInterface;
 use Switon\Redis\Exception\AuthException;
 use Switon\Redis\Exception\ConnectionException;
-use Switon\Redis\Exception\InvalidUriFormatException;
+use Switon\Redis\RedisUri;
 
-use function array_filter;
-use function count;
-use function explode;
 use function is_array;
 use function is_numeric;
 use function is_string;
-use function ltrim;
 use function md5;
-use function parse_str;
-use function parse_url;
 use function sprintf;
-use function str_contains;
-use function str_starts_with;
-use function trim;
 
 /**
  * Connector for `sentinel://` URIs with master discovery and failover fallback.
@@ -53,47 +44,25 @@ class SentinelConnector implements ConnectorInterface
 
     public function connect(string $uri): Redis|RedisCluster
     {
-        parse_str(parse_url($uri, PHP_URL_QUERY) ?? '', $query);
+        $query = RedisUri::query($uri);
         $timeout = isset($query['timeout']) ? (int)$query['timeout'] : 1;
         $persistent = Runtime::isCoroutineEnabled() && isset($query['persistent']) && $query['persistent'] !== '0';
 
-        $master = trim($query['master'] ?? ltrim((parse_url($uri, PHP_URL_PATH) ?? ''), '/'));
-        if ($master === '') {
-            InvalidUriFormatException::raise(
-                'Invalid Redis sentinel URI format: missing master name in "{uri}"',
-                ['uri' => $uri]
-            );
-        }
-
-        $seedPart = $uri;
-        if (str_starts_with($seedPart, 'sentinel://')) {
-            $seedPart = substr($seedPart, 11);
-        }
-        $seedPart = explode('?', $seedPart, 2)[0];
-        $seedPart = explode('/', $seedPart, 2)[0];
-
-        $seeds = [];
-        foreach (array_filter(explode(',', $seedPart)) as $seed) {
-            $seed = trim($seed);
-            $seeds[] = str_contains($seed, ':') ? $seed : "$seed:26379";
-        }
-        if (count($seeds) === 0) {
-            InvalidUriFormatException::raise('Invalid Redis sentinel URI format: "{uri}"', ['uri' => $uri]);
-        }
-
+        $master = RedisUri::master($uri);
         $sentinelAuth = $query['sentinel_auth'] ?? '';
         $redisAuth = $query['auth'] ?? '';
 
-        foreach ($seeds as $seed) {
-            [$sentinelHost, $sentinelPort] = explode(':', $seed, 2);
-            $sentinelPort = (int)$sentinelPort;
-
+        foreach (RedisUri::seeds($uri, 26379) as [$sentinelHost, $sentinelPort]) {
             /** @var Redis $sentinel */
             $sentinel = $this->maker->make(Redis::class);
             $sentinelPersistentId = md5(sprintf('%s|sentinel|%s:%d', $uri, $sentinelHost, $sentinelPort));
-            $sentinelConnected = $persistent
-                ? @$sentinel->pconnect($sentinelHost, $sentinelPort, $timeout, $sentinelPersistentId)
-                : @$sentinel->connect($sentinelHost, $sentinelPort, $timeout);
+            try {
+                $sentinelConnected = $persistent
+                    ? @$sentinel->pconnect($sentinelHost, $sentinelPort, $timeout, $sentinelPersistentId)
+                    : @$sentinel->connect($sentinelHost, $sentinelPort, $timeout);
+            } catch (RedisException) {
+                continue;
+            }
             if (!$sentinelConnected) {
                 continue;
             }
@@ -125,16 +94,20 @@ class SentinelConnector implements ConnectorInterface
             /** @var Redis $redis */
             $redis = $this->maker->make(Redis::class);
             $redisPersistentId = md5(sprintf('%s|master|%s:%d', $uri, $masterHost, $masterPort));
-            $connected = $persistent
-                ? @$redis->pconnect($masterHost, $masterPort, $timeout, $redisPersistentId)
-                : @$redis->connect($masterHost, $masterPort, $timeout);
+            try {
+                $connected = $persistent
+                    ? @$redis->pconnect($masterHost, $masterPort, $timeout, $redisPersistentId)
+                    : @$redis->connect($masterHost, $masterPort, $timeout);
+            } catch (RedisException) {
+                continue;
+            }
             if (!$connected) {
                 continue;
             }
 
             if ($redisAuth !== '' && !$redis->auth($redisAuth)) {
                 $redis->close();
-                AuthException::raise('Redis authentication failed for server at "{uri}"', ['auth' => $redisAuth, 'uri' => $uri]);
+                AuthException::raise('Redis authentication failed for server at "{uri}"', ['uri' => RedisUri::endpoint($uri)]);
             }
 
             return $redis;
@@ -142,7 +115,7 @@ class SentinelConnector implements ConnectorInterface
 
         ConnectionException::raise(
             'Failed to resolve Redis master from sentinel URI "{uri}"',
-            ['uri' => $uri]
+            ['uri' => RedisUri::endpoint($uri)]
         );
     }
 }

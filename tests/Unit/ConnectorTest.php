@@ -15,6 +15,7 @@ use Switon\Redis\Connector\SentinelConnector;
 use Switon\Redis\Exception\AuthException;
 use Switon\Redis\Exception\ConnectionException;
 use Switon\Redis\Exception\InvalidUriFormatException;
+use Switon\Redis\RedisUri;
 use PHPUnit\Framework\TestCase;
 use RedisException;
 
@@ -108,7 +109,7 @@ class ConnectorTest extends TestCase
                 $connector->connect($uri);
                 $this->fail('Expected ' . ConnectionException::class . ' to be thrown.');
             } catch (ConnectionException $e) {
-                $this->assertSame('Failed to connect to Redis server at "' . $uri . '"', $e->getMessage());
+                $this->assertSame('Failed to connect to Redis server at "' . explode('?', $uri)[0] . '"', $e->getMessage());
                 $this->assertSame([], $e->getContext());
             }
         } finally {
@@ -189,8 +190,8 @@ class ConnectorTest extends TestCase
             $connector->connect($uri);
             $this->fail('Expected ' . AuthException::class . ' to be thrown.');
         } catch (AuthException $e) {
-            $this->assertSame('Redis authentication failed for server at "' . $uri . '"', $e->getMessage());
-            $this->assertSame(['auth' => 'secret'], $e->getContext());
+            $this->assertSame('Redis authentication failed for server at "' . explode('?', $uri)[0] . '"', $e->getMessage());
+            $this->assertSame([], $e->getContext());
         }
     }
 
@@ -423,7 +424,7 @@ class ConnectorTest extends TestCase
                 $connector->connect($uri);
                 $this->fail('Expected ' . ConnectionException::class . ' to be thrown.');
             } catch (ConnectionException $e) {
-                $this->assertSame('Failed to connect to Redis server at "' . $uri . '"', $e->getMessage());
+                $this->assertSame('Failed to connect to Redis server at "' . explode('?', $uri)[0] . '"', $e->getMessage());
                 $this->assertSame([], $e->getContext());
             }
         } finally {
@@ -457,6 +458,70 @@ class ConnectorTest extends TestCase
         $this->assertFalse($connector->supports('redis'));
     }
 
+    public function testClusterSeedsExcludeUserInfoAndKeepBracketedIpv6(): void
+    {
+        $cluster = $this->createStub(RedisCluster::class);
+        $maker = $this->createMock(MakerInterface::class);
+        $maker->expects($this->once())->method('make')
+            ->with(RedisCluster::class, [null, ['first:7000', '[::1]:6379', '[2001:db8::1]:7001'], 1, 0.0, false, 'token'])
+            ->willReturn($cluster);
+
+        $uri = 'cluster://user:pass@first:7000,[::1],[2001:db8::1]:7001?auth=token';
+        $this->assertSame($cluster, (new ClusterConnector($maker))->connect($uri));
+    }
+
+    public function testSentinelSeedsExcludeUserInfoBeforeIpv6Failover(): void
+    {
+        $first = $this->createMock(Redis::class);
+        $first->expects($this->once())->method('connect')->with('first', 26380, 1)->willReturn(false);
+        $second = $this->createMock(Redis::class);
+        $second->expects($this->once())->method('connect')->with('[::1]', 26379, 1)->willReturn(true);
+        $second->expects($this->never())->method('auth');
+        $second->expects($this->once())->method('rawCommand')
+            ->with('SENTINEL', 'get-master-addr-by-name', 'main')->willReturn(['primary', '6379']);
+        $master = $this->createMock(Redis::class);
+        $master->expects($this->once())->method('connect')->with('primary', 6379, 1)->willReturn(true);
+        $master->expects($this->never())->method('auth');
+        $maker = $this->createStub(MakerInterface::class);
+        $maker->method('make')->willReturn($first, $second, $master);
+
+        $uri = 'sentinel://user:pass@first:26380,[::1]/main';
+        $this->assertSame($master, (new SentinelConnector($maker))->connect($uri));
+    }
+
+    public function testClusterPreservesOptionsWhenLastSeedOmitsPort(): void
+    {
+        $uri = 'cluster://first:7000,second?timeout=2&read_timeout=1.5&auth=one,two&db=9';
+        $cluster = $this->createStub(RedisCluster::class);
+        $maker = $this->createMock(MakerInterface::class);
+        $maker->expects($this->once())->method('make')
+            ->with(RedisCluster::class, [null, ['first:7000', 'second:6379'], 2, 1.5, false, 'one,two'])
+            ->willReturn($cluster);
+
+        $this->assertSame($cluster, (new ClusterConnector($maker))->connect($uri));
+        $this->assertSame('cluster', RedisUri::scheme($uri));
+        $this->assertSame(0, RedisUri::database($uri));
+    }
+
+    public function testSentinelPreservesMasterAndDatabaseWhenLastSeedOmitsPort(): void
+    {
+        $uri = 'sentinel://first:26380,second/main?timeout=2&db=3';
+        $first = $this->createMock(Redis::class);
+        $first->expects($this->once())->method('connect')->with('first', 26380, 2)->willReturn(false);
+        $second = $this->createMock(Redis::class);
+        $second->expects($this->once())->method('connect')->with('second', 26379, 2)->willReturn(true);
+        $second->expects($this->once())->method('rawCommand')
+            ->with('SENTINEL', 'get-master-addr-by-name', 'main')->willReturn(['primary', '6379']);
+        $master = $this->createMock(Redis::class);
+        $master->expects($this->once())->method('connect')->with('primary', 6379, 2)->willReturn(true);
+        $maker = $this->createStub(MakerInterface::class);
+        $maker->method('make')->willReturn($first, $second, $master);
+
+        $this->assertSame($master, (new SentinelConnector($maker))->connect($uri));
+        $this->assertSame('sentinel', RedisUri::scheme($uri));
+        $this->assertSame(3, RedisUri::database($uri));
+    }
+
     public function testClusterConnectorParsesSeedsAndBuildsClusterClient(): void
     {
         Runtime::setCoroutineEnabled(true);
@@ -468,7 +533,7 @@ class ConnectorTest extends TestCase
                 ->method('make')
                 ->with(
                     RedisCluster::class,
-                    [null, ['10.0.0.1:6379', '10.0.0.2:7001'], 2, null, true, 'pw']
+                    [null, ['10.0.0.1:6379', '10.0.0.2:7001'], 2, 0.0, true, 'pw']
                 )
                 ->willReturn($cluster);
 
@@ -499,7 +564,7 @@ class ConnectorTest extends TestCase
             $connector->connect($uri);
             $this->fail('Expected ' . InvalidUriFormatException::class . ' to be thrown.');
         } catch (InvalidUriFormatException $e) {
-            $this->assertSame('Invalid Redis cluster URI format: "' . $uri . '"', $e->getMessage());
+            $this->assertSame('Invalid Redis cluster URI format: "' . explode('?', $uri)[0] . '"', $e->getMessage());
             $this->assertSame([], $e->getContext());
         }
     }
@@ -513,7 +578,7 @@ class ConnectorTest extends TestCase
             ->method('make')
             ->with(
                 RedisCluster::class,
-                [null, ['10.0.0.1:6379', '10.0.0.2:7001'], 1, null, false, null]
+                [null, ['10.0.0.1:6379', '10.0.0.2:7001'], 1, 0.0, false, null]
             )
             ->willReturn($cluster);
 
@@ -530,7 +595,7 @@ class ConnectorTest extends TestCase
 
         $maker->expects($this->once())
             ->method('make')
-            ->with(RedisCluster::class, [null, ['10.0.0.1:6379'], 1, null, false, null])
+            ->with(RedisCluster::class, [null, ['10.0.0.1:6379'], 1, 0.0, false, null])
             ->willReturn($cluster);
 
         $connector = new ClusterConnector($maker);
@@ -547,7 +612,7 @@ class ConnectorTest extends TestCase
 
         $maker->expects($this->once())
             ->method('make')
-            ->with(RedisCluster::class, [null, ['10.0.0.1:6379'], 1, null, false, null])
+            ->with(RedisCluster::class, [null, ['10.0.0.1:6379'], 1, 0.0, false, null])
             ->willReturn($cluster);
 
         $connector = new ClusterConnector($maker);
@@ -567,7 +632,7 @@ class ConnectorTest extends TestCase
                 ->method('make')
                 ->with(
                     RedisCluster::class,
-                    [null, ['10.0.0.1:6379'], 2, null, false, null]
+                    [null, ['10.0.0.1:6379'], 2, 0.0, false, null]
                 )
                 ->willReturn($cluster);
 
@@ -587,7 +652,7 @@ class ConnectorTest extends TestCase
 
         $maker->expects($this->once())
             ->method('make')
-            ->with(RedisCluster::class, [null, ['10.0.0.1:6379'], 1, null, false, ''])
+            ->with(RedisCluster::class, [null, ['10.0.0.1:6379'], 1, 0.0, false, ''])
             ->willReturn($cluster);
 
         $connector = new ClusterConnector($maker);
@@ -605,7 +670,7 @@ class ConnectorTest extends TestCase
             ->method('make')
             ->with(
                 RedisCluster::class,
-                [null, ['10.0.0.1:6379', '10.0.0.2:7001'], 2, null, false, null]
+                [null, ['10.0.0.1:6379', '10.0.0.2:7001'], 2, 0.0, false, null]
             )
             ->willReturn($cluster);
 
@@ -626,7 +691,7 @@ class ConnectorTest extends TestCase
                 ->method('make')
                 ->with(
                     RedisCluster::class,
-                    [null, ['10.0.0.1:6379'], 2, null, false, null]
+                    [null, ['10.0.0.1:6379'], 2, 0.0, false, null]
                 )
                 ->willReturn($cluster);
 
@@ -1233,7 +1298,7 @@ class ConnectorTest extends TestCase
             $connector->connect($uri);
             $this->fail('Expected ' . ConnectionException::class . ' to be thrown.');
         } catch (ConnectionException $e) {
-            $this->assertSame('Failed to resolve Redis master from sentinel URI "' . $uri . '"', $e->getMessage());
+            $this->assertSame('Failed to resolve Redis master from sentinel URI "' . explode('?', $uri)[0] . '"', $e->getMessage());
             $this->assertSame([], $e->getContext());
         }
     }
@@ -1294,7 +1359,7 @@ class ConnectorTest extends TestCase
             $connector->connect($uri);
             $this->fail('Expected ' . ConnectionException::class . ' to be thrown.');
         } catch (ConnectionException $e) {
-            $this->assertSame('Failed to resolve Redis master from sentinel URI "' . $uri . '"', $e->getMessage());
+            $this->assertSame('Failed to resolve Redis master from sentinel URI "' . explode('?', $uri)[0] . '"', $e->getMessage());
             $this->assertSame([], $e->getContext());
         }
     }
@@ -1439,6 +1504,14 @@ class ConnectorTest extends TestCase
         $this->assertSame($master, $result);
     }
 
+    public function testSentinelRejectsAnArrayInsteadOfAMasterName(): void
+    {
+        $connector = new SentinelConnector($this->createStub(MakerInterface::class));
+
+        $this->expectException(InvalidUriFormatException::class);
+        $connector->connect('sentinel://first:26380,second/main?master[]=other');
+    }
+
     public function testSentinelConnectorTreatsBlankQueryMasterAsMissing(): void
     {
         $connector = new SentinelConnector($this->createMock(MakerInterface::class));
@@ -1529,5 +1602,20 @@ class ConnectorTest extends TestCase
         $connector = new SentinelConnector($maker);
         $result = $connector->connect('sentinel://10.0.0.1:26379/mymaster');
         $this->assertSame($master, $result);
+    }
+
+    public function testSentinelTriesNextSeedAfterConnectionException(): void
+    {
+        $maker = $this->createMock(MakerInterface::class);
+        $failed = $this->createMock(Redis::class);
+        $failed->method('connect')->willThrowException(new RedisException('refused'));
+        $seed = $this->createMock(Redis::class);
+        $seed->method('connect')->willReturn(true);
+        $seed->method('rawCommand')->willReturn(['master', '6379']);
+        $master = $this->createMock(Redis::class);
+        $master->method('connect')->willReturn(true);
+        $maker->expects($this->exactly(3))->method('make')->willReturn($failed, $seed, $master);
+        $connector = new SentinelConnector($maker);
+        $this->assertSame($master, $connector->connect('sentinel://first,second/main'));
     }
 }

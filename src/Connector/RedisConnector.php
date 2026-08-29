@@ -11,9 +11,9 @@ use Switon\Core\Runtime;
 use Switon\Redis\ConnectorInterface;
 use Switon\Redis\Exception\AuthException;
 use Switon\Redis\Exception\ConnectionException;
+use Switon\Redis\RedisUri;
 
 use function md5;
-use function parse_str;
 use function parse_url;
 
 /**
@@ -39,12 +39,12 @@ class RedisConnector implements ConnectorInterface
 
     public function connect(string $uri): Redis|RedisCluster
     {
-        $scheme = parse_url($uri, PHP_URL_SCHEME) ?: 'redis';
+        $scheme = RedisUri::scheme($uri) ?: 'redis';
         $isTls = $scheme === 'rediss';
-        $host = parse_url($uri, PHP_URL_HOST) ?? '127.0.0.1';
-        $port = parse_url($uri, PHP_URL_PORT) ?? 6379;
+        $host = parse_url($uri, PHP_URL_HOST) ?: '127.0.0.1';
+        $port = parse_url($uri, PHP_URL_PORT) ?: 6379;
 
-        parse_str(parse_url($uri, PHP_URL_QUERY) ?? '', $query);
+        $query = RedisUri::query($uri);
         $timeout = isset($query['timeout']) ? (int)$query['timeout'] : 1;
         $persistent = Runtime::isCoroutineEnabled() && isset($query['persistent']) && $query['persistent'] !== '0';
 
@@ -54,14 +54,15 @@ class RedisConnector implements ConnectorInterface
         $persistentId = md5($uri);
         if ($persistent) {
             if (!@$redis->pconnect($connectHost, (int)$port, $timeout, $persistentId)) {
-                ConnectionException::raise('Failed to connect to Redis server at "{uri}"', ['uri' => $uri]);
+                ConnectionException::raise('Failed to connect to Redis server at "{uri}"', ['uri' => RedisUri::endpoint($uri)]);
             }
         } elseif (!@$redis->connect($connectHost, (int)$port, $timeout)) {
-            ConnectionException::raise('Failed to connect to Redis server at "{uri}"', ['uri' => $uri]);
+            ConnectionException::raise('Failed to connect to Redis server at "{uri}"', ['uri' => RedisUri::endpoint($uri)]);
         }
 
         if (($auth = $query['auth'] ?? '') !== '' && !$redis->auth($auth)) {
-            AuthException::raise('Redis authentication failed for server at "{uri}"', ['auth' => $auth, 'uri' => $uri]);
+            $redis->close();
+            AuthException::raise('Redis authentication failed for server at "{uri}"', ['uri' => RedisUri::endpoint($uri)]);
         }
 
         return $redis;

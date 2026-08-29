@@ -13,7 +13,8 @@ use RedisCluster;
  * Guidance: Match by URI scheme only; keep connection side effects inside `connect()`.
  *
  * Road-signs:
- * - supports() for scheme routing
+ * - Connection looks up the configured connector by scheme directly
+ * - supports() reports the schemes accepted by this connector
  * - connect() for native Redis/RedisCluster creation
  *
  * @see \Switon\Redis\Connection
