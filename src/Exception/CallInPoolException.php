@@ -7,9 +7,9 @@ namespace Switon\Redis\Exception;
 use Switon\Redis\Exception;
 
 /**
- * Exception for Redis operations that require a dedicated connection.
+ * A Redis operation would change or depend on pooled connection state.
  *
- * Raised when pool-incompatible commands are executed on pooled clients.
+ * Use a transient client for batches and scans. Configure a separate URI for another database.
  *
  * @see \Switon\Redis\Exception
  * @see \Switon\Redis\Client

@@ -5,22 +5,40 @@ declare(strict_types=1);
 namespace Switon\Redis;
 
 use Redis;
+use Switon\Core\Attribute\AiEntry;
 
 /**
  * Contract for Redis operations with Switon connection and event integration.
  *
- * Use when application code needs Redis-style method calls through DI while
- * keeping pooled and transient connection modes explicit.
+ * Use the injected client for independent commands. Keep one transient client for
+ * a transaction, pipeline, scan or subscription. Both paths use the configured
+ * database. Calling select() on either path throws CallInPoolException.
  *
  * Road-signs:
- * - @mixin Redis
- * - Client __call pooled guard
- * - Client getTransient for stateful commands
- * - Connection
- * - RedisConnecting/Connected
- * - RedisCalling/RedisCalled/RedisClose
+ * - transactions / pipelines / subscriptions: getTransient()
+ * - incremental scans: scan() / hScan() / sScan() / zScan()
+ * - connection events: RedisConnecting / RedisConnected / RedisClose
+ * - command events: RedisCalling / RedisCalled
+ * - application cache / rate limits: SimpleCache / RateLimiterInterface
+ * - background jobs / delayed delivery: QueueInterface
+ * - named Redis clients: NamedLookupInterface
+ *
+ * @see \Switon\Caching\SimpleCache
+ * @see \Switon\Throttle\RateLimiterInterface
+ * @see \Switon\Queue\QueueInterface
+ * @see \Switon\Di\NamedLookupInterface
+ * @see \Switon\Redis\Client::scan()
+ * @see \Switon\Redis\Client::hScan()
+ * @see \Switon\Redis\Client::sScan()
+ * @see \Switon\Redis\Client::zScan()
+ * @see \Switon\Redis\Exception\CallInPoolException
  *
  * @mixin Redis
+ *
+ * @method list<array{string, int}> _masters() Primary node addresses on Redis Cluster.
+ * @method mixed ping(string|array{string, int}|null $keyOrMessage = null, ?string $message = null) Cluster calls require a routing key or node first.
+ * @method array<array-key, mixed>|false|static info(string|array{string, int} ...$sections) Cluster calls take the routing key or node before sections.
+ * @method int|static dbsize(string|array{string, int}|null $node = null) Cluster calls require a routing key or node.
  *
  * @see \Switon\Redis\Client
  * @see \Switon\Redis\Client::__call()
@@ -34,6 +52,7 @@ use Redis;
  * @see \Switon\Redis\Event\RedisCalled
  * @see \Switon\Redis\Event\RedisClose
  */
+#[AiEntry('redis', 'pubsub', 'redis-cluster', 'redis-sentinel')]
 interface ClientInterface
 {
     /**
@@ -48,9 +67,17 @@ interface ClientInterface
     /**
      * Creates a transient client bound to one dedicated connection.
      *
-     * Use this before stateful commands such as transactions, WATCH, or cursor scans.
+     * Call this on the injected client and keep the result through the entire operation.
+     * Calling it on a transient client returns the same instance.
+     * Use the same instance for `watch()`, `multi()` and `exec()`, or for every page
+     * of a scan. Fluent batch calls return that transient client.
+     *
+     * Releasing the last reference discards unfinished batches and clears watches
+     * before returning the connection. If reset fails, the wrapper detaches the handle and attempts to close it.
      *
      * @return static
+     *
+     * @throws \Switon\Pooling\Exception\BusyException If the pool cannot supply a connection
      */
     public function getTransient(): static;
 }

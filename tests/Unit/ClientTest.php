@@ -5,13 +5,16 @@ declare(strict_types=1);
 namespace Switon\Redis\Tests\Unit;
 
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
-use Switon\Pooling\PoolGuard;
-use Switon\Redis\Client;
-use Switon\Redis\Connection;
-use Switon\Redis\Exception\CallInPoolException;
-use Switon\Redis\Tests\TestCase;
+use Redis;
 use RedisException;
 use stdClass;
+use Switon\Pooling\PoolGuard;
+use Switon\Pooling\PoolManager;
+use Switon\Redis\Client;
+use Switon\Redis\Connection;
+use Switon\Redis\ConnectorInterface;
+use Switon\Redis\Exception\CallInPoolException;
+use Switon\Redis\Tests\TestCase;
 
 /**
  * Test cases for Client class.
@@ -158,13 +161,63 @@ class ClientTest extends TestCase
         $this->assertTrue($result);
     }
 
+    public function testPooledScansRequireATransient(): void
+    {
+        $client = $this->createClientForTesting('redis://localhost');
+        $cursor = null;
+        foreach (['scan', 'hscan', 'sScan', 'zScan'] as $method) {
+            try {
+                $method === 'scan' ? $client->scan($cursor) : $client->$method('key', $cursor);
+                $this->fail('Expected a pooled scan to be rejected');
+            } catch (CallInPoolException $e) {
+                $this->assertStringContainsStringIgnoringCase($method, $e->getMessage());
+            }
+        }
+    }
+
+    public function testScanCursorsReachTheCallerByReference(): void
+    {
+        $client = $this->createClientForTesting('redis://localhost');
+        $connection = $this->createMock(Connection::class);
+        $this->poolManager->method('guard')->willReturn(new PoolGuard($this->poolManager, $client, $connection));
+        $connection->expects($this->exactly(8))->method('__call')->willReturnCallback(
+            static function (string $method, array $args): array {
+                $index = $method === 'scan' ? 0 : 1;
+                $args[$index] = $args[$index] === null ? 42 : 0;
+                return ['item'];
+            }
+        );
+
+        $transient = $client->getTransient();
+        foreach (['scan', 'hScan', 'sScan', 'zScan'] as $method) {
+            $cursor = null;
+            foreach ([42, 0] as $expected) {
+                $batch = $method === 'scan'
+                    ? $transient->scan($cursor, '*', 1)
+                    : $transient->$method('key', $cursor, '*', 1);
+                $this->assertSame(['item'], $batch);
+                $this->assertSame($expected, $cursor);
+            }
+        }
+    }
+
+    public function testTransientCannotSwitchDatabase(): void
+    {
+        $client = $this->createClientForTesting('redis://localhost');
+        $connection = $this->createMock(Connection::class);
+        $this->poolManager->method('guard')->willReturn(new PoolGuard($this->poolManager, $client, $connection));
+        $connection->expects($this->never())->method('__call');
+        $this->expectException(CallInPoolException::class);
+        $client->getTransient()->select(2);
+    }
+
     /**
      * Test that __call throws CallInPoolException for restricted methods.
      */
     public function testCallThrowsExceptionForRestrictedMethods(): void
     {
         $client = $this->createClientForTesting('redis://127.0.0.1:6379/0');
-        $restrictedMethods = ['multi', 'watch', 'unwatch', 'pipeline', 'select', 'scan', 'hScan', 'sScan', 'zScan'];
+        $restrictedMethods = ['multi', 'watch', 'unwatch', 'pipeline', 'select', 'SELECT', 'MULTI', 'subscribe', 'pSubscribe', 'sSubscribe', 'monitor'];
 
         foreach ($restrictedMethods as $method) {
             try {
@@ -395,38 +448,74 @@ class ClientTest extends TestCase
         }
     }
 
-    /**
-     * Test that Client works with real PoolManager.
-     */
-    public function testClientWorksWithRealPoolManager(): void
+    public function testGetTransientOnTransientReturnsSameInstance(): void
     {
-        // Use mock pool manager instead of real one for better test control
-        // Real PoolManager requires coroutine environment for proper Channel behavior
-        $client = $this->createClientForTesting('redis://127.0.0.1:6379/0');
-
-        // Create a mock connection for the pool
+        $client = $this->createClientForTesting('redis://localhost');
         $connection = $this->createMock(Connection::class);
-        $connection->expects($this->once())
-            ->method('__call')
-            ->with('get', ['key'])
-            ->willReturn('value');
-
-        // Use mock pool manager to control behavior
         $this->poolManager->expects($this->once())
             ->method('guard')
             ->with($client, 1.0)
-            ->willReturnCallback(function (object $owner, ?float $timeout = null, string $type = 'default') use ($connection) {
-                return new PoolGuard($this->poolManager, $owner, $connection, $type);
+            ->willReturnCallback(function () use ($client, $connection): PoolGuard {
+                return new PoolGuard($this->poolManager, $client, $connection);
             });
-
         $this->poolManager->expects($this->once())
             ->method('release')
             ->with($client, $connection, 'default');
 
-        // Test that client can get connection from pool
-        $result = $client->get('key');
+        $transient = $client->getTransient();
 
-        $this->assertSame('value', $result);
+        $this->assertSame($transient, $transient->getTransient());
+    }
+
+    public function testTransientDestructionResetsConnectionBeforeRelease(): void
+    {
+        $client = $this->createClientForTesting('redis://localhost');
+        $connection = $this->createMock(Connection::class);
+        $events = [];
+        $connection->expects($this->once())
+            ->method('reset')
+            ->willReturnCallback(static function () use (&$events): void {
+                $events[] = 'reset';
+            });
+        $this->poolManager->method('guard')
+            ->willReturnCallback(function () use ($client, $connection): PoolGuard {
+                return new PoolGuard($this->poolManager, $client, $connection);
+            });
+        $this->poolManager->expects($this->once())
+            ->method('release')
+            ->willReturnCallback(static function () use (&$events): void {
+                $events[] = 'release';
+            });
+
+        $transient = $client->getTransient();
+        unset($transient);
+
+        $this->assertSame(['reset', 'release'], $events);
+    }
+
+    public function testFluentPipelineHoldsTheOnlySlotUntilTheClientIsReleased(): void
+    {
+        $pool = $this->make(PoolManager::class);
+        $client = $this->make(Client::class, ['poolManager' => $pool]);
+        $redis = $this->createMock(Redis::class);
+        $redis->method('pipeline')->willReturnSelf();
+        $redis->method('get')->willReturnSelf();
+        $redis->method('exec')->willReturn(['value']);
+        $connector = $this->createStub(ConnectorInterface::class);
+        $connector->method('connect')->willReturn($redis);
+        $connection = $this->make(Connection::class, [
+            'uri' => 'redis://localhost',
+            'owner' => $client,
+            'connectors' => ['redis' => $connector],
+        ]);
+        $pool->add($client, $connection);
+
+        $pipeline = $client->getTransient()->pipeline();
+        $this->assertTrue($pool->isEmpty($client));
+        $this->assertSame($pipeline, $pipeline->get('key'));
+        $this->assertSame(['value'], $pipeline->exec());
+        unset($pipeline);
+        $this->assertFalse($pool->isEmpty($client));
     }
 
     /**

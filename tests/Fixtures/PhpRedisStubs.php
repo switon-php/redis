@@ -12,6 +12,34 @@ if (!class_exists('Redis')) {
     class Redis
     {
         public const OPT_READ_TIMEOUT = 3;
+        public const ATOMIC = 0;
+        public const MULTI = 1;
+        public const PIPELINE = 2;
+
+        public function getMode(): int
+        {
+            return self::ATOMIC;
+        }
+        public function watch(string $key): bool
+        {
+            return true;
+        }
+        public function unwatch(): bool
+        {
+            return true;
+        }
+        public function discard(): bool
+        {
+            return true;
+        }
+        public function pipeline(): static
+        {
+            return $this;
+        }
+        public function exec(): array
+        {
+            return [];
+        }
 
         public function connect(string $host, int $port = 6379, float|int $timeout = 0): bool
         {
@@ -72,6 +100,11 @@ if (!class_exists('Redis')) {
             return 1;
         }
 
+        public function ssubscribe(array $channels, callable $callback): bool
+        {
+            return true;
+        }
+
         public function subscribe(array $channels, callable $callback): bool
         {
             return true;
@@ -102,7 +135,12 @@ if (!class_exists('RedisCluster')) {
             return true;
         }
 
-        public function echo(string $message): mixed
+        public function getMode(): int
+        {
+            return 0;
+        }
+
+        public function echo(string $key, string $message): mixed
         {
             return true;
         }

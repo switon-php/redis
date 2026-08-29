@@ -7,6 +7,7 @@ namespace Switon\Redis;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use Redis;
 use RedisCluster;
+use RedisClusterException;
 use RedisException;
 use Switon\Core\Attribute\Autowired;
 use Switon\Core\ClockInterface;
@@ -24,12 +25,12 @@ use Switon\Redis\Exception\AuthException;
 use Switon\Redis\Exception\ConnectionException;
 use Switon\Redis\Exception\DatabaseSelectException;
 use Switon\Redis\Exception\InvalidUriFormatException;
+use Throwable;
 
 use function in_array;
 use function is_string;
-use function parse_str;
-use function parse_url;
 use function preg_match;
+use function strtolower;
 
 /**
  * Manages Redis single-node, TLS, Sentinel, and Cluster connections from URI definitions.
@@ -61,7 +62,7 @@ class Connection implements OwnerAwareInterface
     #[Autowired] protected MakerInterface $maker;
 
     #[Autowired] protected string $uri;
-    /** @var array<string, ConnectorInterface|string> URI scheme to connector mapping. */
+    /** @var array<string, ConnectorInterface|string> URI scheme to connector instance, class name or DI alias. */
     #[Autowired] protected array $connectors = [
         'cluster' => ClusterConnector::class,
         'redis' => RedisConnector::class,
@@ -72,6 +73,7 @@ class Connection implements OwnerAwareInterface
     protected Redis|RedisCluster|null $redis = null;
     protected ?float $last_heartbeat = null;
     protected int $heartbeat;
+    protected bool $watching = false;
 
     /**
      * Initialize heartbeat interval from URI query.
@@ -95,6 +97,7 @@ class Connection implements OwnerAwareInterface
     {
         $this->redis = null;
         $this->last_heartbeat = null;
+        $this->watching = false;
     }
 
     public function getOwner(): ClientInterface
@@ -107,7 +110,7 @@ class Connection implements OwnerAwareInterface
      */
     protected function connectByUri(string $uri): Redis|RedisCluster
     {
-        $scheme = (parse_url($uri, PHP_URL_SCHEME) ?? '');
+        $scheme = RedisUri::scheme($uri);
 
         $connector = $this->connectors[$scheme] ?? null;
         if (is_string($connector)) {
@@ -117,7 +120,7 @@ class Connection implements OwnerAwareInterface
             return $connector->connect($uri);
         }
 
-        InvalidUriFormatException::raise('Invalid Redis URI format: "{uri}"', ['uri' => $uri]);
+        InvalidUriFormatException::raise('Invalid Redis URI format: "{uri}"', ['uri' => RedisUri::endpoint($uri)]);
     }
 
     /**
@@ -135,12 +138,20 @@ class Connection implements OwnerAwareInterface
      */
     public function getConnect(): Redis|RedisCluster
     {
-        if ($this->redis !== null && $this->clock->microtime() - $this->last_heartbeat > $this->heartbeat) {
+        // A heartbeat inside MULTI or a pipeline would add an unexpected reply.
+        if ($this->redis !== null
+            && $this->clock->microtime() - $this->last_heartbeat > $this->heartbeat
+            && !$this->watching
+            && $this->redis->getMode() === Redis::ATOMIC
+        ) {
             try {
-                if (@$this->redis->echo('heartbeat') === false) {
+                $reply = $this->redis instanceof RedisCluster
+                    ? @$this->redis->echo('heartbeat', 'heartbeat')
+                    : @$this->redis->echo('heartbeat');
+                if ($reply === false) {
                     $this->close();
                 }
-            } catch (RedisException) {
+            } catch (RedisException|RedisClusterException) {
                 $this->close();
             }
         }
@@ -152,29 +163,29 @@ class Connection implements OwnerAwareInterface
 
             $redis = $this->connectByUri($uri);
 
-            parse_str((parse_url($uri, PHP_URL_QUERY) ?: ''), $query);
+            try {
+                if ($redis instanceof Redis) {
+                    $db = RedisUri::database($uri);
+                    $query = RedisUri::query($uri);
+                    if ($db !== 0 && !$redis->select($db)) {
+                        DatabaseSelectException::raise('Failed to select Redis database {db}', ['db' => $db]);
+                    }
 
-            if (isset($query['db'])) {
-                $db = (int)$query['db'];
-            } elseif (preg_match('#/(\d+)#', (parse_url($uri, PHP_URL_PATH) ?: ''), $match) === 1) {
-                $db = (int)$match[1];
-            } else {
-                $db = 0;
-            }
-
-            // Database selection and read_timeout are Redis-only options.
-            if ($redis instanceof Redis) {
-                if ($db !== 0 && !$redis->select($db)) {
-                    DatabaseSelectException::raise('Failed to select Redis database {db}', ['db' => $db]);
+                    if (($read_timeout = $query['read_timeout'] ?? null) !== null) {
+                        $redis->setOption(Redis::OPT_READ_TIMEOUT, $read_timeout);
+                    }
                 }
 
-                if (($read_timeout = $query['read_timeout'] ?? null) !== null) {
-                    // Note: read_timeout should be numeric, but we pass it as-is to Redis
-                    $redis->setOption(Redis::OPT_READ_TIMEOUT, $read_timeout);
+                $this->eventDispatcher->dispatch(new RedisConnected($this, $uri, $redis));
+            } catch (Throwable $failure) {
+                // Dropping a persistent handle can put a partially configured socket back into phpredis.
+                try {
+                    $redis->close();
+                } catch (Throwable) {
+                    // Preserve the connection setup failure.
                 }
+                throw $failure;
             }
-
-            $this->eventDispatcher->dispatch(new RedisConnected($this, $uri, $redis));
 
             $this->redis = $redis;
         }
@@ -189,22 +200,56 @@ class Connection implements OwnerAwareInterface
      */
     public function close(): void
     {
-        if ($this->redis) {
-            $this->eventDispatcher->dispatch(new RedisClose($this, $this->uri, $this->redis));
+        $redis = $this->redis;
+        if ($redis === null) {
+            return;
+        }
 
-            $this->redis->close();
-            $this->redis = null;
-            $this->last_heartbeat = null;
+        $this->redis = null;
+        $this->last_heartbeat = null;
+        $this->watching = false;
+        try {
+            $this->eventDispatcher->dispatch(new RedisClose($this, $this->uri, $redis));
+        } finally {
+            $redis->close();
+        }
+    }
+
+    /** @internal Clear unfinished work before returning a transient connection. */
+    public function reset(): void
+    {
+        if ($this->redis === null) {
+            return;
+        }
+
+        try {
+            $mode = $this->redis->getMode();
+            $clean = $mode === Redis::ATOMIC || $this->redis->discard();
+            // Discarding a client-side pipeline leaves a server-side WATCH active.
+            if ($clean && $this->watching && $mode !== Redis::MULTI) {
+                $clean = $this->redis->unwatch();
+            }
+        } catch (Throwable) {
+            $clean = false;
+        }
+        $this->watching = false;
+
+        if (!$clean) {
+            try {
+                $this->close();
+            } catch (Throwable) {
+                // The guard must still return the detached wrapper during destruction.
+            }
         }
     }
 
     /**
      * Executes one Redis command with blocking-command timeout handling.
      *
-     * `subscribe`, `psubscribe`, and `monitor` temporarily force `OPT_READ_TIMEOUT=-1`.
+     * `subscribe`, `psubscribe`, `ssubscribe` and `monitor` temporarily force `OPT_READ_TIMEOUT=-1`.
      *
      * @param string $name Redis command name
-     * @param array<int, mixed> $arguments Redis command arguments
+     * @param array<int|string, mixed> $arguments Redis command arguments
      *
      * @return mixed
      */
@@ -212,14 +257,23 @@ class Connection implements OwnerAwareInterface
     {
         $redis = $this->getConnect();
 
+        $name = strtolower($name);
         $read_timeout = null;
-        if (in_array($name, ['subscribe', 'psubscribe', 'monitor'], true)) {
+        if (in_array($name, ['subscribe', 'psubscribe', 'ssubscribe', 'monitor'], true)) {
             $read_timeout = $redis->getOption(Redis::OPT_READ_TIMEOUT);
             $redis->setOption(Redis::OPT_READ_TIMEOUT, -1);
         }
 
         try {
+            // Only a real MULTI ends WATCH on EXEC or DISCARD. A pipeline can queue WATCH itself.
+            $endsTransaction = $this->watching && ($name === 'exec' || $name === 'discard')
+                && $redis->getMode() === Redis::MULTI;
             $return = @$redis->$name(...$arguments);
+            if ($name === 'watch' && ($return === true || $return === $redis)) {
+                $this->watching = true;
+            } elseif ($endsTransaction || ($name === 'unwatch' && $return === true)) {
+                $this->watching = false;
+            }
         } finally {
             if ($read_timeout !== null) {
                 $redis->setOption(Redis::OPT_READ_TIMEOUT, $read_timeout);
@@ -233,7 +287,7 @@ class Connection implements OwnerAwareInterface
      * Wraps Redis command execution with `RedisCalling` and `RedisCalled` events.
      *
      * @param string $method Redis method name
-     * @param array<int, mixed> $arguments Redis method arguments
+     * @param array<int|string, mixed> $arguments Redis method arguments
      *
      * @return mixed
      */
@@ -247,6 +301,6 @@ class Connection implements OwnerAwareInterface
 
         $this->eventDispatcher->dispatch(new RedisCalled($this, $method, $arguments, $elapsed, $return));
 
-        return $return;
+        return $return !== null && $return === $this->redis ? $this : $return;
     }
 }

@@ -11,19 +11,14 @@ use Switon\Redis\Exception\CallInPoolException;
 
 use function is_object;
 use function preg_match;
+use function strcasecmp;
 
 /**
  * Redis client implementation backed by Switon connection pools.
  *
- * Use when you need Redis commands through dependency injection, with transient
- * dedicated clients for pool-incompatible operations.
- *
- * Guidance: In pooled mode, commands that require connection state (`watch`, `unwatch`, `multi`, `pipeline`, `select`, `scan` and variants) must use `getTransient()` first.
- *
- * Road-signs:
- * - pooled call guard in __call
- * - transient client for stateful commands
- * - Connection call dispatch
+ * Ordinary calls borrow one slot per command. getTransient() pins one slot
+ * until the last reference to that client is released. Choose the database
+ * in the URI so subsequent borrowers cannot inherit a dynamic selection.
  *
  * @see \Switon\Redis\ClientInterface
  * @see \Switon\Redis\Connection
@@ -38,7 +33,7 @@ class Client implements ClientInterface
     /** @var PoolManagerInterface<Client, Connection> */
     #[Autowired] protected PoolManagerInterface $poolManager;
 
-    #[Autowired] protected ?string $uri; #redis://127.0.0.1/1?timeout=3&retry_interval=0&auth=&persistent=0
+    #[Autowired] protected ?string $uri;
     #[Autowired] protected int $pool_timeout = 1;
     #[Autowired] protected int $pool_size = 4;
 
@@ -73,11 +68,12 @@ class Client implements ClientInterface
     /**
      * Dispatch Redis calls through pooled or dedicated connections.
      *
-     * Methods that require dedicated connection state (for example transactions,
-     * scans, or Redis object returns) throw `CallInPoolException` in pooled mode.
+     * Pooled calls reject transactions, scans and subscriptions before dispatch.
+     * An unexpected object result is rejected after execution, so the command may
+     * already have taken effect. Both modes reject `select()` before dispatch.
      *
      * @param string $method Redis method name
-     * @param array<int, mixed> $arguments Redis method arguments
+     * @param array<int|string, mixed> $arguments Redis method arguments
      *
      * @return mixed
      *
@@ -85,11 +81,11 @@ class Client implements ClientInterface
      */
     public function __call(string $method, array $arguments): mixed
     {
-        // Check for pooled restriction when not using a transient client.
-        if (!$this->guard) {
-            if (preg_match('#^(watch|unwatch|multi|pipeline|select|scan|[shz]Scan)$#', $method) === 1) {
-                CallInPoolException::raise('Method "{method}" cannot be called in connection pool', ['method' => $method]);
-            }
+        if (strcasecmp($method, 'select') === 0) {
+            CallInPoolException::raise('Method "{method}" changes the connection database. Configure a separate client URI instead.', ['method' => $method]);
+        }
+        if (!$this->guard && preg_match('#^(watch|unwatch|multi|pipeline|[shz]?scan|[ps]?subscribe|monitor)$#i', $method)) {
+            CallInPoolException::raise('Method "{method}" requires getTransient()', ['method' => $method]);
         }
 
         // Use the transient guard or borrow one connection from the pool.
@@ -104,7 +100,43 @@ class Client implements ClientInterface
             CallInPoolException::raise('Method "{method}" cannot be called in connection pool', ['method' => $method]);
         }
 
-        return $return;
+        // Keep the guard alive when phpredis returns itself for fluent calls.
+        return $return === $connection ? $this : $return;
+    }
+
+    /** Release transaction state before the guard returns this connection to the pool. */
+    public function __destruct()
+    {
+        if ($this->guard !== null) {
+            $this->guard->resource->reset();
+        }
+    }
+
+    /**
+     * Scan keys on a transient client. Start with null and continue until the cursor is zero.
+     * Options follow phpredis, including the routing key or address for RedisCluster.
+     */
+    public function scan(int|string|null &$iterator, mixed ...$options): mixed
+    {
+        return $this->__call('scan', [&$iterator, ...$options]);
+    }
+
+    /** Scan hash fields and values, updating the caller’s cursor by reference. */
+    public function hScan(string $key, int|string|null &$iterator, mixed ...$options): mixed
+    {
+        return $this->__call('hScan', [$key, &$iterator, ...$options]);
+    }
+
+    /** Scan set members, updating the caller’s cursor by reference. */
+    public function sScan(string $key, int|string|null &$iterator, mixed ...$options): mixed
+    {
+        return $this->__call('sScan', [$key, &$iterator, ...$options]);
+    }
+
+    /** Scan sorted set members and scores, updating the caller’s cursor by reference. */
+    public function zScan(string $key, int|string|null &$iterator, mixed ...$options): mixed
+    {
+        return $this->__call('zScan', [$key, &$iterator, ...$options]);
     }
 
     /**
@@ -114,6 +146,10 @@ class Client implements ClientInterface
      */
     public function getTransient(): static
     {
+        if ($this->guard !== null) {
+            return $this;
+        }
+
         $transient = clone $this;
         $transient->guard = $this->poolManager->guard($this, $this->pool_timeout);
         return $transient;

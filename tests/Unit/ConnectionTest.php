@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Switon\Redis\Tests\Unit;
 
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Redis;
 use RedisCluster;
 use Switon\Core\ClockInterface;
@@ -170,7 +171,7 @@ class ConnectionTest extends TestCase
             $connection->getConnect();
             $this->fail('Expected ' . ConnectionException::class . ' to be thrown.');
         } catch (ConnectionException $e) {
-            $this->assertSame('Failed to connect to Redis server at "' . $uri . '"', $e->getMessage());
+            $this->assertSame('Failed to connect to Redis server at "' . explode('?', $uri)[0] . '"', $e->getMessage());
             $this->assertSame([], $e->getContext());
         }
     }
@@ -201,8 +202,8 @@ class ConnectionTest extends TestCase
             $connection->getConnect();
             $this->fail('Expected ' . AuthException::class . ' to be thrown.');
         } catch (AuthException $e) {
-            $this->assertSame('Redis authentication failed for server at "' . $uri . '"', $e->getMessage());
-            $this->assertSame(['auth' => 'wrongpassword'], $e->getContext());
+            $this->assertSame('Redis authentication failed for server at "' . explode('?', $uri)[0] . '"', $e->getMessage());
+            $this->assertSame([], $e->getContext());
         }
     }
 
@@ -265,6 +266,7 @@ class ConnectionTest extends TestCase
         $connection = $this->createConnectionForTesting($uri);
 
         $redis = $this->createMock(Redis::class);
+        $redis->expects($this->once())->method('close')->willReturn(true);
         $redis->expects($this->once())
             ->method('connect')
             ->willReturn(true);
@@ -299,7 +301,7 @@ class ConnectionTest extends TestCase
             $connection->getConnect();
             $this->fail('Expected ' . InvalidUriFormatException::class . ' to be thrown.');
         } catch (InvalidUriFormatException $e) {
-            $this->assertSame('Invalid Redis URI format: "' . $uri . '"', $e->getMessage());
+            $this->assertSame('Invalid Redis URI format: "' . explode('?', $uri)[0] . '"', $e->getMessage());
             $this->assertSame([], $e->getContext());
         }
     }
@@ -414,7 +416,7 @@ class ConnectionTest extends TestCase
             ->method('make')
             ->with(
                 RedisCluster::class,
-                [null, ['127.0.0.1:6379'], 2, null, false, 'secret']
+                [null, ['127.0.0.1:6379'], 2, 0.0, false, 'secret']
             )
             ->willReturn($cluster);
 
@@ -447,7 +449,7 @@ class ConnectionTest extends TestCase
             ->method('make')
             ->with(
                 RedisCluster::class,
-                [null, ['127.0.0.1:6379'], 2, null, false, null]
+                [null, ['127.0.0.1:6379'], 2, 0.0, false, null]
             )
             ->willReturn($cluster);
 
@@ -469,7 +471,7 @@ class ConnectionTest extends TestCase
             ->method('make')
             ->with(
                 RedisCluster::class,
-                [null, ['10.0.0.1:7000', '10.0.0.2:7001'], 2, null, false, null]
+                [null, ['10.0.0.1:7000', '10.0.0.2:7001'], 2, 0.0, false, null]
             )
             ->willReturn($cluster);
 
@@ -491,7 +493,7 @@ class ConnectionTest extends TestCase
             ->method('make')
             ->with(
                 RedisCluster::class,
-                [null, ['10.0.0.1:6379', '10.0.0.2:6379'], 2, null, false, null]
+                [null, ['10.0.0.1:6379', '10.0.0.2:6379'], 2, 0.0, false, null]
             )
             ->willReturn($cluster);
 
@@ -511,7 +513,7 @@ class ConnectionTest extends TestCase
             $connection->getConnect();
             $this->fail('Expected ' . InvalidUriFormatException::class . ' to be thrown.');
         } catch (InvalidUriFormatException $e) {
-            $this->assertSame('Invalid Redis URI format: "' . $uri . '"', $e->getMessage());
+            $this->assertSame('Invalid Redis URI format: "' . explode('?', $uri)[0] . '"', $e->getMessage());
             $this->assertSame([], $e->getContext());
         }
     }
@@ -948,9 +950,9 @@ class ConnectionTest extends TestCase
     }
 
     /**
-     * Test that cluster connections do not attempt Redis-only read_timeout option.
+     * Cluster receives its read timeout in the constructor.
      */
-    public function testGetConnectClusterDoesNotApplyReadTimeoutOption(): void
+    public function testClusterReceivesReadTimeoutAtConstruction(): void
     {
         $uri = 'cluster://127.0.0.1?read_timeout=3';
         $connection = $this->createConnectionForTesting($uri);
@@ -958,7 +960,7 @@ class ConnectionTest extends TestCase
         $cluster = $this->createMock(RedisCluster::class);
         $this->mockContainer->expects($this->once())
             ->method('make')
-            ->with(RedisCluster::class, [null, ['127.0.0.1:6379'], 1, null, false, null])
+            ->with(RedisCluster::class, [null, ['127.0.0.1:6379'], 1, 3.0, false, null])
             ->willReturn($cluster);
 
         $result = $connection->getConnect();
@@ -1015,10 +1017,19 @@ class ConnectionTest extends TestCase
         );
     }
 
+    public static function subscriptionMethods(): iterable
+    {
+        yield ['subscribe'];
+        if (method_exists(Redis::class, 'ssubscribe')) {
+            yield ['ssubscribe'];
+        }
+    }
+
     /**
      * Test that call() handles subscribe operations with read_timeout adjustment.
      */
-    public function testCallHandlesSubscribeOperationsWithReadTimeoutAdjustment(): void
+    #[DataProvider('subscriptionMethods')]
+    public function testCallHandlesSubscribeOperationsWithReadTimeoutAdjustment(string $method): void
     {
         $uri = 'redis://127.0.0.1:6379/0';
         $connection = $this->createConnectionForTesting($uri);
@@ -1039,7 +1050,7 @@ class ConnectionTest extends TestCase
                 return true;
             });
         $redis->expects($this->once())
-            ->method('subscribe')
+            ->method($method)
             ->with(['channel'], $this->anything())
             ->willReturn(true);
 
@@ -1048,7 +1059,7 @@ class ConnectionTest extends TestCase
             ->with(Redis::class)
             ->willReturn($redis);
 
-        $connection->subscribe(['channel'], function () {
+        $connection->$method(['channel'], function () {
         });
 
         $this->assertSame(
@@ -1578,7 +1589,7 @@ class ConnectionTest extends TestCase
             $this->fail('Expected ' . InvalidUriFormatException::class . ' to be thrown.');
         } catch (InvalidUriFormatException $e) {
             $this->assertSame(
-                'Invalid Redis sentinel URI format: missing master name in "' . $uri . '"',
+                'Invalid Redis sentinel URI format: missing master name in "sentinel://10.0.0.1:26379"',
                 $e->getMessage()
             );
             $this->assertSame([], $e->getContext());
@@ -1630,7 +1641,7 @@ class ConnectionTest extends TestCase
                 ->method('make')
                 ->with(
                     RedisCluster::class,
-                    [null, ['127.0.0.1:6379'], 1, null, true, null]
+                    [null, ['127.0.0.1:6379'], 1, 0.0, true, null]
                 )
                 ->willReturn($cluster);
 
@@ -1646,7 +1657,7 @@ class ConnectionTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $redis = $this->createMock(Redis::class);
 
-        $uriWithQuery = 'redis://127.0.0.1:6379/0?auth=secret&timeout=2';
+        $uriWithQuery = 'redis://user:pass@127.0.0.1:6379/0?auth=secret&timeout=2';
         $event = new RedisConnected($connection, $uriWithQuery, $redis);
         $this->assertSame(['uri' => 'redis://127.0.0.1:6379/0'], $event->jsonSerialize());
 
@@ -1655,9 +1666,150 @@ class ConnectionTest extends TestCase
         $this->assertSame(['uri' => $uriWithoutQuery], $event2->jsonSerialize());
     }
 
-    /**
-     * Helper method to create Connection instance for testing.
-     */
+    public function testClusterHeartbeatUsesARoutingKey(): void
+    {
+        $connection = $this->createConnectionForTesting('cluster://localhost?heartbeat=0');
+        $cluster = $this->createMock(RedisCluster::class);
+        $this->mockContainer->method('make')->willReturn($cluster);
+        $cluster->expects($this->once())->method('echo')->with('heartbeat', 'heartbeat')->willReturn('heartbeat');
+        $connection->getConnect();
+        $this->assertSame($cluster, $connection->getConnect());
+    }
+
+    public function testAbandonedBatchIsDiscardedBeforeReuse(): void
+    {
+        $connection = $this->createConnectionForTesting('redis://localhost?heartbeat=0');
+        $redis = $this->createMock(Redis::class);
+        $this->mockContainer->method('make')->willReturn($redis);
+        $redis->method('connect')->willReturn(true);
+        $redis->method('getMode')->willReturn(Redis::MULTI);
+        $redis->expects($this->never())->method('echo');
+        $redis->expects($this->once())->method('discard')->willReturn(true);
+        $connection->getConnect();
+        $connection->getConnect();
+        $connection->reset();
+    }
+
+    public static function watchedPipelines(): iterable
+    {
+        yield 'abandoned' => [null];
+        yield 'executed' => ['exec'];
+        yield 'discarded' => ['discard'];
+    }
+
+    #[DataProvider('watchedPipelines')]
+    public function testPipelineLeavesWatchForCleanup(?string $finish): void
+    {
+        $connection = $this->createConnectionForTesting('redis://localhost');
+        $redis = $this->createMock(Redis::class);
+        $this->mockContainer->method('make')->willReturn($redis);
+        $redis->method('connect')->willReturn(true);
+        $redis->method('watch')->willReturn(true);
+        $mode = Redis::ATOMIC;
+        $redis->method('getMode')->willReturnCallback(static function () use (&$mode): int {
+            return $mode;
+        });
+        $redis->method('pipeline')->willReturnCallback(static function () use (&$mode, $redis): Redis {
+            $mode = Redis::PIPELINE;
+            return $redis;
+        });
+        $redis->method('exec')->willReturnCallback(static function () use (&$mode): array {
+            $mode = Redis::ATOMIC;
+            return [];
+        });
+        $redis->method('discard')->willReturnCallback(static function () use (&$mode): bool {
+            $mode = Redis::ATOMIC;
+            return true;
+        });
+        $redis->expects($this->once())->method('unwatch')->willReturnCallback(static function () use (&$mode): bool {
+            self::assertSame(Redis::ATOMIC, $mode);
+            return true;
+        });
+
+        $connection->watch('item');
+        $connection->pipeline();
+        if ($finish !== null) {
+            $connection->$finish();
+        }
+        $connection->reset();
+        $connection->reset();
+    }
+
+    public function testUnfinishedWatchIsClearedBeforeReuse(): void
+    {
+        $connection = $this->createConnectionForTesting('redis://localhost');
+        $redis = $this->createMock(Redis::class);
+        $this->mockContainer->method('make')->willReturn($redis);
+        $redis->method('connect')->willReturn(true);
+        $redis->method('watch')->willReturn(true);
+        $redis->expects($this->once())->method('unwatch')->willReturn(true);
+        $connection->watch('item');
+        $connection->reset();
+        $connection->reset();
+    }
+
+    public function testFailedSelectionPreservesDriverErrorIfCloseAlsoFails(): void
+    {
+        $connection = $this->createConnectionForTesting('redis://localhost/3');
+        $redis = $this->createMock(Redis::class);
+        $this->mockContainer->method('make')->willReturn($redis);
+        $redis->method('connect')->willReturn(true);
+        $failure = new RedisException('select failed');
+        $redis->method('select')->willThrowException($failure);
+        $redis->expects($this->once())->method('close')->willThrowException(new RedisException('close failed'));
+
+        try {
+            $connection->getConnect();
+            $this->fail('Expected the selection failure');
+        } catch (RedisException $e) {
+            $this->assertSame($failure, $e);
+        }
+    }
+
+    public function testWatchCleanupFailureClosesHandleEvenWhenCloseListenerThrows(): void
+    {
+        $connection = $this->createConnectionForTesting('redis://localhost');
+        $redis = $this->createMock(Redis::class);
+        $second = $this->createStub(Redis::class);
+        $this->mockContainer->method('make')->willReturn($redis, $second);
+        $redis->method('connect')->willReturn(true);
+        $second->method('connect')->willReturn(true);
+        $redis->method('watch')->willReturn(true);
+        $redis->method('unwatch')->willThrowException(new RedisException('unwatch failed'));
+        $redis->expects($this->once())->method('close')->willReturn(true);
+        $this->eventDispatcher->method('dispatch')->willReturnCallback(static function (object $event): object {
+            if ($event instanceof RedisClose) {
+                throw new RuntimeException('listener failed');
+            }
+            return $event;
+        });
+
+        $connection->watch('key');
+        $connection->reset();
+        $this->assertSame($second, $connection->getConnect());
+    }
+
+    public function testResetDropsHandleWhenCleanupFails(): void
+    {
+        $connection = $this->createConnectionForTesting('redis://localhost');
+        $redis = $this->createMock(Redis::class);
+        $second = $this->createMock(Redis::class);
+        $second->method('connect')->willReturn(true);
+        $this->mockContainer->expects($this->exactly(2))
+            ->method('make')
+            ->with(Redis::class)
+            ->willReturn($redis, $second);
+        $redis->method('connect')->willReturn(true);
+        $redis->method('getMode')->willReturn(Redis::MULTI);
+        $redis->expects($this->once())->method('discard')->willThrowException(new RedisException('lost'));
+        $redis->expects($this->once())->method('close')->willReturn(true);
+
+        $connection->getConnect();
+        $connection->reset();
+
+        $this->assertSame($second, $connection->getConnect());
+    }
+
     protected function createConnectionForTesting(string $uri): Connection
     {
         // Create mock container for make() function calls
