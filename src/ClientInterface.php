@@ -8,7 +8,7 @@ use Redis;
 use Switon\Core\Attribute\AiEntry;
 
 /**
- * Contract for Redis operations with Switon connection and event integration.
+ * Redis client for commands, pipelines, transactions and subscriptions.
  *
  * Use the injected client for independent commands. Keep one transient client for
  * a transaction, pipeline, scan or subscription. Both paths use the configured
