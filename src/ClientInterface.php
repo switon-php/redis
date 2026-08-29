@@ -19,14 +19,13 @@ use Switon\Core\Attribute\AiEntry;
  *
  * Road-signs:
  * - transactions / pipelines / subscriptions: getTransient()
- * - incremental scans: scan() / hScan() / sScan() / zScan()
  * - connection and command events: RedisConnected / RedisCalling / RedisCalled
- * - application cache / rate limits: SimpleCache / RateLimiterInterface
- * - background jobs / delayed delivery: QueueInterface
+ * - application cache: SimpleCache (switon/cache)
+ * - delayed jobs: QueueInterface (switon/queue)
  * - named Redis clients: NamedLookupInterface
  *
  * @see \Switon\Caching\SimpleCache
- * @see \Switon\Throttle\RateLimiterInterface
+ * @see \Switon\Throttle\RateLimiterInterface Redis rate limiting (switon/throttle)
  * @see \Switon\Queue\QueueInterface
  * @see \Switon\Di\NamedLookupInterface
  * @see \Switon\Redis\Client::scan()
